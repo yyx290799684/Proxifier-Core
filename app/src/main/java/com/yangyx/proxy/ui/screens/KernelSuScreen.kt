@@ -1,7 +1,12 @@
 package com.yangyx.proxy.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
+import android.widget.Toast
 import androidx.compose.foundation.background
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,6 +23,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Autorenew
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
@@ -62,6 +68,7 @@ fun KernelSuScreen(
     onToggleBootAutoStart: (Boolean) -> Unit = {},
     onApplyRules: () -> Unit,
     onFlushRules: () -> Unit,
+    onRefreshDiagnostics: () -> Unit = {},
     onExportModule: ((File) -> Unit) -> Unit
 ) {
     val context = LocalContext.current
@@ -358,13 +365,51 @@ fun KernelSuScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
                             Icon(Icons.Default.Terminal, contentDescription = null)
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
                                 text = "Shell 终端输出控制台",
                                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
                             )
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            TextButton(
+                                onClick = onRefreshDiagnostics,
+                                enabled = isRootAvailable,
+                                modifier = Modifier.testTag("refresh_root_diagnostics_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Refresh,
+                                    contentDescription = "刷新实时统计",
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(2.dp))
+                                Text("统计")
+                            }
+                            TextButton(
+                                onClick = {
+                                    if (rootShellLog.isBlank()) {
+                                        Toast.makeText(context, "暂无可复制的 Shell 日志", Toast.LENGTH_SHORT).show()
+                                        return@TextButton
+                                    }
+                                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                    clipboard.setPrimaryClip(ClipData.newPlainText("KernelSuShellLog", rootShellLog))
+                                    Toast.makeText(context, "已复制 Shell 控制台日志", Toast.LENGTH_SHORT).show()
+                                },
+                                modifier = Modifier.testTag("copy_root_shell_log_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.ContentCopy,
+                                    contentDescription = "复制 Shell 控制台日志",
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(2.dp))
+                                Text("复制")
+                            }
                         }
                     }
 
@@ -375,12 +420,14 @@ fun KernelSuScreen(
                         color = MaterialTheme.colorScheme.surfaceVariant,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text(
-                            text = rootShellLog.ifEmpty { "暂无执行的 Shell 命令控制台日志。" },
-                            fontFamily = FontFamily.Monospace,
-                            style = MaterialTheme.typography.bodySmall,
-                            modifier = Modifier.padding(12.dp)
-                        )
+                        SelectionContainer {
+                            Text(
+                                text = rootShellLog.ifEmpty { "暂无执行的 Shell 命令控制台日志。" },
+                                fontFamily = FontFamily.Monospace,
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.padding(12.dp)
+                            )
+                        }
                     }
                 }
             }

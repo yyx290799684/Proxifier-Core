@@ -95,8 +95,10 @@ class ProxyTileService : TileService() {
                         updateTileState()
                     }
                 } else {
-                    // KernelSU Mode: Start foreground boot service synchronously
-                    val ksuIntent = Intent(applicationContext, KernelSuBootService::class.java)
+                    // KernelSU Mode: Start foreground boot service synchronously (skip its own auto-apply to avoid double start)
+                    val ksuIntent = Intent(applicationContext, KernelSuBootService::class.java).apply {
+                        putExtra(KernelSuBootService.EXTRA_SKIP_INITIAL_APPLY, true)
+                    }
                     try {
                         ContextCompat.startForegroundService(applicationContext, ksuIntent)
                     } catch (e: Exception) {
@@ -113,7 +115,7 @@ class ProxyTileService : TileService() {
 
                             LocalTransparentProxyServer.start(
                                 context = applicationContext,
-                                port = 1080,
+                                port = LocalTransparentProxyServer.DEFAULT_TCP_PORT,
                                 proxy = activeP,
                                 proxies = allP,
                                 rules = rules,
@@ -124,7 +126,13 @@ class ProxyTileService : TileService() {
                                 }
                             )
 
-                            KernelSuManager.applyRules(applicationContext, activeP, rules)
+                            KernelSuManager.applyRules(
+                                context = applicationContext,
+                                server = activeP,
+                                rules = rules,
+                                localListenPort = LocalTransparentProxyServer.DEFAULT_TCP_PORT,
+                                allProxies = allP
+                            )
                         } catch (e: Exception) {
                             e.printStackTrace()
                         }

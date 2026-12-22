@@ -15,12 +15,16 @@ import com.yangyx.proxy.engine.KernelSuManager
 import com.yangyx.proxy.engine.LocalTransparentProxyServer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 
 class KernelSuBootService : Service() {
 
-    private val serviceJob = Job()
+    companion object {
+        const val EXTRA_SKIP_INITIAL_APPLY = "EXTRA_SKIP_INITIAL_APPLY"
+    }
+
+    private val serviceJob = SupervisorJob()
     private val serviceScope = CoroutineScope(Dispatchers.IO + serviceJob)
 
     private var wakeLock: PowerManager.WakeLock? = null
@@ -35,33 +39,35 @@ class KernelSuBootService : Service() {
     }
 
     private fun acquireWakeLocks() {
-        try {
+        runCatching {
             val powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager
             wakeLock = powerManager?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Proxifier:RootProxyWakeLock")?.apply {
-                acquire(10 * 60 * 60 * 1000L) // 10 hours max
+                acquire(12 * 60 * 60 * 1000L)
             }
 
             val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            @Suppress("DEPRECATION")
             wifiLock = wifiManager?.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "Proxifier:RootProxyWifiLock")?.apply {
                 acquire()
             }
-        } catch (e: Exception) {
-            e.printStackTrace()
         }
     }
 
     private fun releaseWakeLocks() {
-        try {
+        runCatching {
             if (wakeLock?.isHeld == true) wakeLock?.release()
             if (wifiLock?.isHeld == true) wifiLock?.release()
-        } catch (e: Exception) {
-            e.printStackTrace()
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val repository = ProxyRepository(applicationContext)
+        // Avoid double-starting LocalTransparentProxyServer and iptables when launched directly by Repository/Tile
+        val skipApply = intent?.getBooleanExtra(EXTRA_SKIP_INITIAL_APPLY, false) == true
+        if (skipApply) {
+            return START_STICKY
+        }
 
+        val repository = ProxyRepository(applicationContext)
         serviceScope.launch {
             try {
                 val activeProxy = repository.proxyDao.getActiveProxySync()
@@ -70,7 +76,7 @@ class KernelSuBootService : Service() {
 
                 LocalTransparentProxyServer.start(
                     context = applicationContext,
-                    port = 1080,
+                    port = LocalTransparentProxyServer.DEFAULT_TCP_PORT,
                     proxy = activeProxy,
                     proxies = allProxies,
                     rules = activeRules,
@@ -78,10 +84,17 @@ class KernelSuBootService : Service() {
                         serviceScope.launch {
                             repository.logDao.insertLog(log)
                         }
-                    }
+                    },
+                    skipIfRunning = true
                 )
 
-                KernelSuManager.applyRules(applicationContext, activeProxy, activeRules)
+                KernelSuManager.applyRules(
+                    context = applicationContext,
+                    server = activeProxy,
+                    rules = activeRules,
+                    localListenPort = LocalTransparentProxyServer.DEFAULT_TCP_PORT,
+                    allProxies = allProxies
+                )
             } catch (e: Exception) {
                 e.printStackTrace()
             }
@@ -91,13 +104,14 @@ class KernelSuBootService : Service() {
     }
 
     override fun onDestroy() {
-        super.onDestroy()
         releaseWakeLocks()
-        serviceScope.launch {
-            KernelSuManager.flushRules()
-            LocalTransparentProxyServer.stop()
+        LocalTransparentProxyServer.stop()
+        // Run cleanup in an independent scope so serviceJob.cancel() doesn't abort flushRules()
+        CoroutineScope(Dispatchers.IO).launch {
+            runCatching { KernelSuManager.flushRules() }
         }
         serviceJob.cancel()
+        super.onDestroy()
     }
 
     private fun startForegroundNotification() {
@@ -117,7 +131,7 @@ class KernelSuBootService : Service() {
 
         val notification = NotificationCompat.Builder(this, channelId)
             .setContentTitle("Proxifier Root 透明代理已启动")
-            .setContentText("已锁定 CPU 及网络后台保活，常驻接管网络流量")
+            .setContentText("已锁定 CPU 及网络后台保活，常驻接管网络与 Fake-IP 域名分流")
             .setSmallIcon(android.R.drawable.ic_menu_compass)
             .setOngoing(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)

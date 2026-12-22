@@ -10,6 +10,7 @@ import com.yangyx.proxy.data.model.ProxyServer
 import com.yangyx.proxy.data.model.ProxyType
 import com.yangyx.proxy.data.model.RuleAction
 import com.yangyx.proxy.engine.KernelSuManager
+import com.yangyx.proxy.engine.LocalDnsProxyServer
 import com.yangyx.proxy.engine.LocalTransparentProxyServer
 import com.yangyx.proxy.engine.RootShellManager
 import com.yangyx.proxy.engine.Socks5Tester
@@ -143,8 +144,8 @@ class ProxyRepository(private val context: Context) {
 
         if (root || ksu) {
             _rootShellLog.value = "Root access verified: ${if (ksu) "KernelSU Detected" else "Standard Root (su) Detected"}"
-            // If proxy is not running when app opens, flush iptables to ensure no leftover rules block internet
-            if (!_isKernelSuRunning.value && _engineMode.value == EngineMode.KERNELSU_TRANSPARENT) {
+            // Only flush leftover iptables rules if LocalTransparentProxyServer is genuinely NOT running
+            if (!LocalTransparentProxyServer.isRunning.value && _engineMode.value == EngineMode.KERNELSU_TRANSPARENT) {
                 KernelSuManager.flushRules()
             }
         } else {
@@ -212,6 +213,15 @@ class ProxyRepository(private val context: Context) {
         }
     }
 
+    suspend fun syncRunningConfig() = withContext(Dispatchers.IO) {
+        val activeP = proxyDao.getActiveProxySync()
+        val allP = proxyDao.getAllProxiesSync()
+        val rules = ruleDao.getEnabledRulesSync()
+        if (LocalTransparentProxyServer.isRunning.value) {
+            LocalTransparentProxyServer.updateConfig(activeP, allP, rules)
+        }
+    }
+
     suspend fun applyRootRules() = withContext(Dispatchers.IO) {
         _lastEngineError.value = null
         val activeP = proxyDao.getActiveProxySync()
@@ -219,7 +229,9 @@ class ProxyRepository(private val context: Context) {
         val rules = ruleDao.getEnabledRulesSync()
 
         try {
-            val intent = Intent(context, com.yangyx.proxy.service.KernelSuBootService::class.java)
+            val intent = Intent(context, com.yangyx.proxy.service.KernelSuBootService::class.java).apply {
+                putExtra(com.yangyx.proxy.service.KernelSuBootService.EXTRA_SKIP_INITIAL_APPLY, true)
+            }
             androidx.core.content.ContextCompat.startForegroundService(context, intent)
         } catch (e: Exception) {
             e.printStackTrace()
@@ -227,7 +239,7 @@ class ProxyRepository(private val context: Context) {
 
         LocalTransparentProxyServer.start(
             context = context,
-            port = 1080,
+            port = LocalTransparentProxyServer.DEFAULT_TCP_PORT,
             proxy = activeP,
             proxies = allP,
             rules = rules,
@@ -238,7 +250,20 @@ class ProxyRepository(private val context: Context) {
             }
         )
 
-        val result = KernelSuManager.applyRules(context, activeP, rules)
+        if (!LocalTransparentProxyServer.isRunning.value) {
+            val err = LocalTransparentProxyServer.lastError.value ?: "本地透明代理端口监听未就绪，已取消挂载 iptables 规则以防断网。"
+            _lastEngineError.value = err
+            _rootShellLog.value = "Aborted applyRules: $err"
+            return@withContext com.yangyx.proxy.engine.ShellResult(exitCode = -3, output = "", error = err)
+        }
+
+        val result = KernelSuManager.applyRules(
+            context = context,
+            server = activeP,
+            rules = rules,
+            localListenPort = LocalTransparentProxyServer.DEFAULT_TCP_PORT,
+            allProxies = allP
+        )
         _isKernelSuRunning.value = (result.exitCode == 0)
         _rootShellLog.value = "Exit Code ${result.exitCode}\nSTDOUT:\n${result.output}\nSTDERR:\n${result.error}"
 
@@ -282,6 +307,15 @@ class ProxyRepository(private val context: Context) {
         val result = KernelSuManager.flushRules()
         _isKernelSuRunning.value = false
         _rootShellLog.value = "Flushed Root Rules.\nSTDOUT: ${result.output}\nSTDERR: ${result.error}"
+        result
+    }
+
+    suspend fun refreshRootDiagnostics() = withContext(Dispatchers.IO) {
+        val result = KernelSuManager.collectDiagnostics(
+            localListenPort = LocalTransparentProxyServer.DEFAULT_TCP_PORT,
+            localDnsPort = LocalDnsProxyServer.DEFAULT_PORT
+        )
+        _rootShellLog.value = "Exit Code ${result.exitCode}\nSTDOUT:\n${result.output}\nSTDERR:\n${result.error}"
         result
     }
 

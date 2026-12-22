@@ -3,9 +3,9 @@ package com.yangyx.proxy.engine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.BufferedReader
-import java.io.DataOutputStream
 import java.io.File
 import java.io.InputStreamReader
+import java.util.concurrent.TimeUnit
 
 data class ShellResult(
     val exitCode: Int,
@@ -14,6 +14,13 @@ data class ShellResult(
 )
 
 object RootShellManager {
+
+    private val SU_CANDIDATES = listOf(
+        "su",
+        "/system/bin/su",
+        "/system/xbin/su",
+        "/debug_ramdisk/su"
+    )
 
     /**
      * Checks whether Root or KernelSU is accessible on the device.
@@ -27,67 +34,96 @@ object RootShellManager {
      * Checks if KernelSU is specifically present on the device.
      */
     suspend fun checkKernelSu(): Boolean = withContext(Dispatchers.IO) {
-        // KernelSU creates /data/adb/ksu or has specific ksu binary / sysfs interface
-        val ksuDirExists = File("/data/adb/ksu").exists()
-        val ksuModuleDir = File("/data/adb/modules").exists()
+        val ksuDirExists = runCatching { File("/data/adb/ksu").exists() }.getOrDefault(false)
         if (ksuDirExists) return@withContext true
 
-        val res = execute("ksu --version")
+        val res = execute("ksu --version", timeoutSeconds = 5L)
         if (res.exitCode == 0) return@withContext true
 
         // Fallback: test if root access is present
         checkRootAccess()
     }
 
+    private fun startSuProcess(): Process {
+        var lastError: Exception? = null
+        for (suPath in SU_CANDIDATES) {
+            try {
+                if (suPath.startsWith("/") && !File(suPath).exists()) continue
+                return ProcessBuilder(suPath).start()
+            } catch (e: Exception) {
+                lastError = e
+            }
+        }
+        throw lastError ?: IllegalStateException("No su binary available")
+    }
+
     /**
-     * Executes shell command under root (`su`).
+     * Executes shell command under root (`su`) with UTF-8 encoding, concurrent
+     * stdout/stderr draining (prevents pipe deadlocks), and a bounded timeout.
      */
-    suspend fun execute(cmd: String): ShellResult = withContext(Dispatchers.IO) {
+    suspend fun execute(cmd: String, timeoutSeconds: Long = 20L): ShellResult = withContext(Dispatchers.IO) {
         var process: Process? = null
-        var os: DataOutputStream? = null
-        var stdoutReader: BufferedReader? = null
-        var stderrReader: BufferedReader? = null
+        var stdoutThread: Thread? = null
+        var stderrThread: Thread? = null
 
         val stdout = StringBuilder()
         val stderr = StringBuilder()
         var exitCode = -1
 
         try {
-            process = Runtime.getRuntime().exec("su")
-            os = DataOutputStream(process.outputStream)
-            os.writeBytes("$cmd\n")
-            os.writeBytes("exit\n")
-            os.flush()
+            process = startSuProcess()
+            val proc = process
 
-            stdoutReader = BufferedReader(InputStreamReader(process.inputStream))
-            var line: String?
-            while (stdoutReader.readLine().also { line = it } != null) {
-                stdout.append(line).append("\n")
-            }
-
-            stderrReader = BufferedReader(InputStreamReader(process.errorStream))
-            while (stderrReader.readLine().also { line = it } != null) {
-                stderr.append(line).append("\n")
-            }
-
-            exitCode = process.waitFor()
-        } catch (e: Exception) {
-            // Fallback for non-root environment execution
-            try {
-                process = Runtime.getRuntime().exec(cmd)
-                stdoutReader = BufferedReader(InputStreamReader(process.inputStream))
-                var line: String?
-                while (stdoutReader.readLine().also { line = it } != null) {
-                    stdout.append(line).append("\n")
+            stdoutThread = Thread {
+                runCatching {
+                    BufferedReader(InputStreamReader(proc.inputStream, Charsets.UTF_8)).use { reader ->
+                        var line: String?
+                        while (reader.readLine().also { line = it } != null) {
+                            stdout.append(line).append('\n')
+                        }
+                    }
                 }
-                exitCode = process.waitFor()
-            } catch (ex: Exception) {
-                stderr.append(e.localizedMessage ?: "Command failed")
+            }.apply {
+                isDaemon = true
+                start()
             }
+
+            stderrThread = Thread {
+                runCatching {
+                    BufferedReader(InputStreamReader(proc.errorStream, Charsets.UTF_8)).use { reader ->
+                        var line: String?
+                        while (reader.readLine().also { line = it } != null) {
+                            stderr.append(line).append('\n')
+                        }
+                    }
+                }
+            }.apply {
+                isDaemon = true
+                start()
+            }
+
+            proc.outputStream.use { os ->
+                os.write(cmd.toByteArray(Charsets.UTF_8))
+                os.write("\nexit\n".toByteArray(Charsets.UTF_8))
+                os.flush()
+            }
+
+            val finished = proc.waitFor(timeoutSeconds, TimeUnit.SECONDS)
+            if (!finished) {
+                proc.destroyForcibly()
+                exitCode = -2
+                stderr.append("Command timed out after ${timeoutSeconds}s\n")
+            } else {
+                exitCode = proc.exitValue()
+            }
+
+            runCatching { stdoutThread.join(1000L) }
+            runCatching { stderrThread.join(1000L) }
+        } catch (e: Exception) {
+            exitCode = -1
+            stderr.append("Root (su) execution failed: ")
+            stderr.append(e.localizedMessage ?: e.javaClass.simpleName)
         } finally {
-            runCatching { os?.close() }
-            runCatching { stdoutReader?.close() }
-            runCatching { stderrReader?.close() }
             runCatching { process?.destroy() }
         }
 

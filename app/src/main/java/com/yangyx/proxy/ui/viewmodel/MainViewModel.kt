@@ -110,8 +110,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             repository.setActiveProxy(proxy.id)
             if (isVpnRunning.value) {
-                // Restart engine to apply new active node
-                repository.toggleProxyEngine(true)
+                if (engineMode.value == EngineMode.VPN_SERVICE) {
+                    VpnProxyService.restart(getApplication())
+                } else {
+                    repository.toggleProxyEngine(true)
+                }
             }
         }
     }
@@ -134,6 +137,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun saveProxyServer(proxy: ProxyServer) {
         viewModelScope.launch {
             repository.proxyDao.insertProxy(proxy)
+            repository.syncRunningConfig()
             _userMessage.value = "Saved Proxy: ${proxy.name}"
         }
     }
@@ -141,6 +145,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun deleteProxyServer(proxy: ProxyServer) {
         viewModelScope.launch {
             repository.proxyDao.deleteProxy(proxy)
+            repository.syncRunningConfig()
             _userMessage.value = "Deleted ${proxy.name}"
         }
     }
@@ -148,6 +153,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun saveRule(rule: ProxyRule) {
         viewModelScope.launch {
             repository.ruleDao.insertRule(rule)
+            repository.syncRunningConfig()
             _userMessage.value = "Saved Rule: ${rule.name}"
         }
     }
@@ -155,6 +161,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun deleteRule(rule: ProxyRule) {
         viewModelScope.launch {
             repository.ruleDao.deleteRule(rule)
+            repository.syncRunningConfig()
             _userMessage.value = "Deleted Rule: ${rule.name}"
         }
     }
@@ -162,18 +169,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun toggleRuleEnabled(rule: ProxyRule) {
         viewModelScope.launch {
             repository.ruleDao.setRuleEnabled(rule.id, !rule.isEnabled)
+            repository.syncRunningConfig()
         }
     }
 
     fun moveRuleUp(rule: ProxyRule) {
         viewModelScope.launch {
             repository.moveRuleUp(rule)
+            repository.syncRunningConfig()
         }
     }
 
     fun moveRuleDown(rule: ProxyRule) {
         viewModelScope.launch {
             repository.moveRuleDown(rule)
+            repository.syncRunningConfig()
         }
     }
 
@@ -188,6 +198,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _userMessage.value = "Flushing Root iptables Rules..."
             repository.flushRootRules()
+        }
+    }
+
+    fun refreshRootDiagnostics() {
+        viewModelScope.launch {
+            repository.refreshRootDiagnostics()
+            _userMessage.value = "已刷新实时流量统计与诊断信息"
         }
     }
 

@@ -245,6 +245,7 @@ class MainActivity : ComponentActivity() {
                                 onToggleBootAutoStart = { viewModel.setBootAutoStart(it) },
                                 onApplyRules = { viewModel.applyRootRules() },
                                 onFlushRules = { viewModel.flushRootRules() },
+                                onRefreshDiagnostics = { viewModel.refreshRootDiagnostics() },
                                 onExportModule = { onExportDone ->
                                     viewModel.exportKernelSuModule(onExportDone)
                                 }

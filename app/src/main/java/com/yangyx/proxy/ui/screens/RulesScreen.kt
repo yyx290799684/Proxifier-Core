@@ -601,17 +601,20 @@ fun RuleEditDialog(
             Button(
                 onClick = {
                     if (name.isNotBlank()) {
-                        val domains = targetDomainsInput.split(";", ",").map { it.trim() }.filter { it.isNotBlank() }
-                        val ips = targetIpsInput.split(";", ",").map { it.trim() }.filter { it.isNotBlank() }
+                        val domains = targetDomainsInput.split(";", ",", "；", "，", "\n").map { it.trim() }.filter { it.isNotBlank() }
+                        val ips = targetIpsInput.split(";", ",", "；", "，", "\n").map { it.trim() }.filter { it.isNotBlank() }
                         onSave(
                             ProxyRule(
                                 id = rule?.id ?: 0,
-                                name = name,
+                                name = name.trim(),
+                                isEnabled = rule?.isEnabled ?: true,
+                                priority = rule?.priority ?: 0,
                                 action = action,
                                 targetProxyId = if (action == RuleAction.PROXY) targetProxyId else null,
                                 targetPackages = selectedPackages,
                                 targetDomains = domains,
                                 targetIps = ips,
+                                targetPorts = rule?.targetPorts ?: emptyList(),
                                 ignoreIfProxyDown = ignoreIfProxyDown
                             )
                         )
