@@ -587,12 +587,19 @@ EOF
             echo "[CONNTRACK] $(ls -la /proc/net/nf_conntrack /proc/net/ip_conntrack 2>&1 | tr '\n' ' ')"
             echo "[KMOD_CONFIG] $(zgrep -E 'CONFIG_(IP6_NF_NAT|NF_NAT|NF_TABLES|NETFILTER_XT_TARGET_TPROXY|NF_CONNTRACK_PROCFS|IP6_NF_MANGLE)=' /proc/config.gz 2>/dev/null | tr '\n' ' ' || echo unavailable)"
             echo "[SYSCTL] route_localnet_all=$(cat /proc/sys/net/ipv4/conf/all/route_localnet 2>/dev/null) route_localnet_lo=$(cat /proc/sys/net/ipv4/conf/lo/route_localnet 2>/dev/null) rp_filter_lo=$(cat /proc/sys/net/ipv4/conf/lo/rp_filter 2>/dev/null)"
+            echo "[UDP_BUFS] rmem_default=$(cat /proc/sys/net/core/rmem_default 2>/dev/null) rmem_max=$(cat /proc/sys/net/core/rmem_max 2>/dev/null)"
+            echo "[SNMP_UDP]"
+            grep -E '^Udp:' /proc/net/snmp 2>/dev/null || true
+            grep -E '^Udp6(InDatagrams|OutDatagrams|NoPorts|InErrors|RcvbufErrors|SndbufErrors|InCsumErrors|IgnoredMulti)' /proc/net/snmp6 2>/dev/null | tr '\n' ' ' || true
+            echo ""
             echo "[PORTS] tcp_$localListenPort=$(grep -i ":$tcpPortHex " /proc/net/tcp /proc/net/tcp6 2>/dev/null | head -n 1 || echo MISSING) | udp_$localDnsPort=$(grep -i ":$dnsPortHex " /proc/net/udp /proc/net/udp6 2>/dev/null | head -n 1 || echo MISSING) | udp6_$localDns6Port=$(grep -i ":$dns6PortHex " /proc/net/udp6 2>/dev/null | head -n 1 || echo MISSING)"
             if [ -n "${'$'}IPT" ]; then
                 echo "[NAT/OUTPUT]"
                 "${'$'}IPT" -w 5 -t nat -L OUTPUT -n -v 2>/dev/null | head -n 8 || true
                 echo "[NAT/PROXIFIER_OUT]"
-                "${'$'}IPT" -w 5 -t nat -L PROXIFIER_OUT -n -v 2>/dev/null | head -n 45 || true
+                "${'$'}IPT" -w 5 -t nat -L PROXIFIER_OUT -n -v 2>/dev/null | head -n 15 || true
+                echo "[NAT/PROXIFIER_OUT_TAIL]"
+                "${'$'}IPT" -w 5 -t nat -L PROXIFIER_OUT -n -v 2>/dev/null | tail -n 8 || true
                 echo "[NAT/PROXIFIER_POST]"
                 "${'$'}IPT" -w 5 -t nat -L PROXIFIER_POST -n -v 2>/dev/null | head -n 6 || true
                 echo "[RAW/OUTPUT]"

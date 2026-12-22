@@ -43,7 +43,9 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -55,12 +57,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.yangyx.proxy.data.model.ConnectionLog
 import com.yangyx.proxy.data.model.EngineMode
+import com.yangyx.proxy.data.model.PoolSnapshot
 import com.yangyx.proxy.data.model.ProxyServer
+import com.yangyx.proxy.ui.components.PoolStatsCard
 import com.yangyx.proxy.ui.theme.CyberPrimary
 import com.yangyx.proxy.ui.theme.CyberSecondary
 import com.yangyx.proxy.ui.theme.DirectColor
 import com.yangyx.proxy.ui.theme.ProxyColor
 import com.yangyx.proxy.ui.theme.RejectColor
+import kotlinx.coroutines.delay
 
 import com.yangyx.proxy.data.model.displayHost
 
@@ -75,6 +80,8 @@ fun DashboardScreen(
     bytesDownSec: Long,
     totalBytesUp: Long,
     totalBytesDown: Long,
+    poolSnapshot: PoolSnapshot = PoolSnapshot(),
+    poolHistory: List<PoolSnapshot> = emptyList(),
     recentLogs: List<ConnectionLog>,
     lastError: String? = null,
     onToggleEngine: () -> Unit,
@@ -82,8 +89,17 @@ fun DashboardScreen(
     onNavigateProxies: () -> Unit,
     onNavigateRules: () -> Unit,
     onClearLastError: () -> Unit = {},
-    onForceReset: () -> Unit = {}
+    onForceReset: () -> Unit = {},
+    onRefreshPoolStats: () -> Unit = {}
 ) {
+    val currentRefresh by rememberUpdatedState(onRefreshPoolStats)
+    LaunchedEffect(Unit) {
+        while (true) {
+            currentRefresh()
+            delay(1500L)
+        }
+    }
+
     val infiniteTransition = rememberInfiniteTransition(label = "pulse")
     val pulseScale by infiniteTransition.animateFloat(
         initialValue = 1f,
@@ -375,6 +391,17 @@ fun DashboardScreen(
                     }
                 }
             }
+        }
+
+        // Real-time Thread Pool & Connection Telemetry Card
+        item {
+            PoolStatsCard(
+                snapshot = poolSnapshot,
+                history = poolHistory,
+                isRunning = isVpnRunning,
+                engineMode = engineMode,
+                onRefresh = onRefreshPoolStats
+            )
         }
 
         // Rule-Based Routing Control Card

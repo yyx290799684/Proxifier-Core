@@ -5,6 +5,7 @@ import android.content.Intent
 import com.yangyx.proxy.data.db.AppDatabase
 import com.yangyx.proxy.data.model.ConnectionLog
 import com.yangyx.proxy.data.model.EngineMode
+import com.yangyx.proxy.data.model.PoolSnapshot
 import com.yangyx.proxy.data.model.ProxyRule
 import com.yangyx.proxy.data.model.ProxyServer
 import com.yangyx.proxy.data.model.ProxyType
@@ -135,6 +136,35 @@ class ProxyRepository(private val context: Context) {
 
     private val _rootShellLog = MutableStateFlow("")
     val rootShellLog: StateFlow<String> = _rootShellLog
+
+    private val _currentPoolSnapshot = MutableStateFlow(PoolSnapshot())
+    val currentPoolSnapshot: StateFlow<PoolSnapshot> = _currentPoolSnapshot
+
+    private val _poolHistory = MutableStateFlow<List<PoolSnapshot>>(emptyList())
+    val poolHistory: StateFlow<List<PoolSnapshot>> = _poolHistory
+
+    fun samplePoolStats(): PoolSnapshot {
+        val tcp = LocalTransparentProxyServer.getTcpPoolMetrics()
+        val dns = LocalDnsProxyServer.getDnsPoolMetrics()
+        val snap = PoolSnapshot(
+            timestampMs = System.currentTimeMillis(),
+            tcpActiveSockets = tcp.activeSockets,
+            tcpActiveRelays = tcp.activeRelays,
+            tcpActiveThreads = tcp.activeThreads,
+            tcpPoolSize = tcp.poolSize,
+            tcpMaxThreads = tcp.maxThreads,
+            dnsActiveThreads = dns.activeThreads,
+            dnsPoolSize = dns.poolSize,
+            dnsMaxThreads = dns.maxThreads,
+            dnsQueueSize = dns.queueSize,
+            dnsQueueCapacity = dns.queueCapacity
+        )
+        _currentPoolSnapshot.value = snap
+        val current = _poolHistory.value
+        val updated = if (current.size >= 30) current.drop(current.size - 29) + snap else current + snap
+        _poolHistory.value = updated
+        return snap
+    }
 
     suspend fun checkSystemRoot() = withContext(Dispatchers.IO) {
         val root = RootShellManager.checkRootAccess()
@@ -315,7 +345,9 @@ class ProxyRepository(private val context: Context) {
             localListenPort = LocalTransparentProxyServer.DEFAULT_TCP_PORT,
             localDnsPort = LocalDnsProxyServer.DEFAULT_PORT
         )
-        _rootShellLog.value = "Exit Code ${result.exitCode}\nSTDOUT:\n${result.output}\nSTDERR:\n${result.error}"
+        val poolStats = "[APP_POOLS] ${LocalTransparentProxyServer.runtimeStats()} | ${LocalDnsProxyServer.runtimeStats()}"
+        val dnsStats = "[APP_DNS_STATS] ${LocalDnsProxyServer.dnsDiagStats()}"
+        _rootShellLog.value = "Exit Code ${result.exitCode}\n$poolStats\n$dnsStats\nSTDOUT:\n${result.output}\nSTDERR:\n${result.error}"
         result
     }
 

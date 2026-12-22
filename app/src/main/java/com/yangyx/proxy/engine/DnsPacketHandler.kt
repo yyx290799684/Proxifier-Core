@@ -6,7 +6,9 @@ import android.net.NetworkCapabilities
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.Inet4Address
+import java.net.Inet6Address
 import java.net.InetAddress
+import java.net.SocketTimeoutException
 
 /**
  * DNS packet parser, Fake-IP / NXDOMAIN / Empty-NOERROR response synthesizer,
@@ -21,8 +23,24 @@ object DnsPacketHandler {
 
     private const val FAKE_IP_TTL_SECONDS = 15
 
-    // Reliable fallback DNS servers (mix of domestic & global so direct DNS works reliably anywhere)
+    // Reliable fallback DNS servers (domestic first for low RTT, then global)
     val FALLBACK_DNS_SERVERS = listOf("223.5.5.5", "119.29.29.29", "1.1.1.1", "8.8.8.8")
+
+    data class PhysicalDnsConfig(
+        val ipv4Servers: List<String>,
+        val activeIpv6Servers: List<Inet6Address>,
+        val fetchedAtMs: Long
+    )
+
+    data class ForwardResult(
+        val response: ByteArray?,
+        val upstreamUsed: String?,
+        val attempted: List<String>
+    )
+
+    @Volatile
+    private var cachedDnsConfig: PhysicalDnsConfig? = null
+    private const val DNS_CFG_CACHE_TTL_MS = 2000L
 
     data class DnsQuestion(
         val transactionId: Int,
@@ -109,6 +127,13 @@ object DnsPacketHandler {
      */
     fun buildNxDomainResponse(query: ByteArray, question: DnsQuestion): ByteArray {
         return buildHeaderOnlyResponse(query, question, rcode = 3)
+    }
+
+    /**
+     * Builds a SERVFAIL response so clients/netd fail fast instead of stalling on full timeouts.
+     */
+    fun buildServFailResponse(query: ByteArray, question: DnsQuestion): ByteArray {
+        return buildHeaderOnlyResponse(query, question, rcode = 2)
     }
 
     private fun buildHeaderOnlyResponse(query: ByteArray, question: DnsQuestion, rcode: Int): ByteArray {
@@ -211,16 +236,53 @@ object DnsPacketHandler {
     }
 
     /**
-     * Queries the device's real underlying (non-VPN) IPv4 DNS servers from ConnectivityManager.
+     * Collects physical (non-VPN) DNS servers prioritizing the system's active default network
+     * FIRST, then fast public resolvers, and secondary/background networks last.
+     * Prevents unreachable cellular DNS (e.g. 221.12.x.x) from blocking Wi-Fi DNS resolution.
      */
-    fun getPhysicalDnsServers(context: Context?): List<String> {
-        val result = LinkedHashSet<String>()
+    fun getPhysicalDnsConfig(context: Context?): PhysicalDnsConfig {
+        val now = System.currentTimeMillis()
+        val cached = cachedDnsConfig
+        if (cached != null && now - cached.fetchedAtMs in 0..DNS_CFG_CACHE_TTL_MS) {
+            return cached
+        }
+
+        val activeV4 = LinkedHashSet<String>()
+        val secondaryV4 = LinkedHashSet<String>()
+        val activeV6 = LinkedHashSet<Inet6Address>()
+
         if (context != null) {
             runCatching {
                 val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
                 if (cm != null) {
+                    val activeNet = cm.activeNetwork
+                    if (activeNet != null) {
+                        val caps = cm.getNetworkCapabilities(activeNet)
+                        if (caps != null && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                            val lp = cm.getLinkProperties(activeNet)
+                            if (lp != null) {
+                                for (dns in lp.dnsServers) {
+                                    when (dns) {
+                                        is Inet4Address -> {
+                                            val host = dns.hostAddress
+                                            if (!host.isNullOrBlank() && host != "127.0.0.1" && host != "0.0.0.0" && !FakeIpManager.isFakeIp(host)) {
+                                                activeV4.add(host)
+                                            }
+                                        }
+                                        is Inet6Address -> {
+                                            if (!dns.isLoopbackAddress && !dns.isAnyLocalAddress) {
+                                                activeV6.add(dns)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     @Suppress("DEPRECATION")
                     for (network in cm.allNetworks) {
+                        if (network == activeNet) continue
                         val caps = cm.getNetworkCapabilities(network) ?: continue
                         if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
                         if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
@@ -229,16 +291,192 @@ object DnsPacketHandler {
                             if (dns is Inet4Address) {
                                 val host = dns.hostAddress
                                 if (!host.isNullOrBlank() && host != "127.0.0.1" && host != "0.0.0.0" && !FakeIpManager.isFakeIp(host)) {
-                                    result.add(host)
+                                    secondaryV4.add(host)
                                 }
+                            } else if (activeV6.isEmpty() && dns is Inet6Address && !dns.isLoopbackAddress && !dns.isAnyLocalAddress) {
+                                activeV6.add(dns)
                             }
                         }
                     }
                 }
             }
         }
-        result.addAll(FALLBACK_DNS_SERVERS)
-        return result.toList()
+
+        val orderedV4 = LinkedHashSet<String>()
+        orderedV4.addAll(activeV4)
+        orderedV4.addAll(FALLBACK_DNS_SERVERS)
+        orderedV4.addAll(secondaryV4)
+
+        val config = PhysicalDnsConfig(
+            ipv4Servers = orderedV4.toList(),
+            activeIpv6Servers = activeV6.toList(),
+            fetchedAtMs = now
+        )
+        cachedDnsConfig = config
+        return config
+    }
+
+    /**
+     * Queries the device's real underlying (non-VPN) IPv4 DNS servers, active network first.
+     */
+    fun getPhysicalDnsServers(context: Context?): List<String> {
+        return getPhysicalDnsConfig(context).ipv4Servers
+    }
+
+    /**
+     * Smart upstream DNS forwarding using single-socket staggered hedging across IPv4 upstreams
+     * (active network primary first, then public resolvers like 223.5.5.5 / 119.29.29.29),
+     * falling back to the active network's IPv6 DNS (e.g. fe80::1%wlan0 or 2408:8888::8)
+     * when IPv4 upstreams all fail.
+     */
+    fun forwardQuerySmart(
+        context: Context?,
+        queryBytes: ByteArray,
+        queryLen: Int,
+        timeoutMs: Int = 1100,
+        protectSocket: ((DatagramSocket) -> Boolean)? = null
+    ): ForwardResult {
+        val cfg = getPhysicalDnsConfig(context)
+        val v4Result = forwardQueryHedged(
+            queryBytes = queryBytes,
+            queryLen = queryLen,
+            upstreamServers = cfg.ipv4Servers,
+            totalTimeoutMs = timeoutMs,
+            protectSocket = protectSocket
+        )
+        if (v4Result.response != null) return v4Result
+
+        val attempted = v4Result.attempted.toMutableList()
+        if (cfg.activeIpv6Servers.isNotEmpty()) {
+            val recvBuf = ByteArray(4096)
+            val expectedTxId0 = if (queryLen >= 2) queryBytes[0] else 0
+            val expectedTxId1 = if (queryLen >= 2) queryBytes[1] else 0
+            for (v6Addr in cfg.activeIpv6Servers.take(2)) {
+                val label = v6Addr.hostAddress ?: v6Addr.toString()
+                attempted.add(label)
+                var ds: DatagramSocket? = null
+                try {
+                    ds = DatagramSocket()
+                    protectSocket?.invoke(ds)
+                    ds.soTimeout = 450
+                    ds.send(DatagramPacket(queryBytes, queryLen, v6Addr, 53))
+                    val recvDp = DatagramPacket(recvBuf, recvBuf.size)
+                    ds.receive(recvDp)
+                    if (recvDp.length >= 12 &&
+                        (queryLen < 2 || (recvBuf[0] == expectedTxId0 && recvBuf[1] == expectedTxId1)) &&
+                        (recvBuf[2].toInt() and 0x80) != 0
+                    ) {
+                        return ForwardResult(recvBuf.copyOfRange(0, recvDp.length), label, attempted)
+                    }
+                } catch (_: Exception) {
+                    // Try next IPv6 DNS server
+                } finally {
+                    runCatching { ds?.close() }
+                }
+            }
+        }
+        return ForwardResult(null, null, attempted)
+    }
+
+    /**
+     * Forwards a raw UDP DNS query using a single DatagramSocket with staggered hedging:
+     * Wave 0 (0ms)   -> candidates[0] (active network primary DNS)
+     * Wave 1 (180ms) -> candidates[1..2] (fast fallback DNS like 223.5.5.5 / 119.29.29.29)
+     * Wave 2 (450ms) -> candidates[3..4] (global fallback DNS like 1.1.1.1 / 8.8.8.8)
+     * Returns immediately on the first valid matching DNS response.
+     */
+    private fun forwardQueryHedged(
+        queryBytes: ByteArray,
+        queryLen: Int,
+        upstreamServers: List<String>,
+        totalTimeoutMs: Int = 1100,
+        protectSocket: ((DatagramSocket) -> Boolean)? = null
+    ): ForwardResult {
+        val cleanTargets = ArrayList<Pair<String, InetAddress>>(5)
+        val sourceList = if (upstreamServers.isEmpty()) FALLBACK_DNS_SERVERS else upstreamServers
+        for (raw in sourceList) {
+            if (cleanTargets.size >= 5) break
+            val clean = raw.trim()
+            if (clean.isEmpty() || FakeIpManager.isFakeIp(clean) || clean == "127.0.0.1" || clean == "0.0.0.0") {
+                continue
+            }
+            val addrBytes = ipv4ToBytes(clean) ?: continue
+            val addr = runCatching { InetAddress.getByAddress(addrBytes) }.getOrNull() ?: continue
+            cleanTargets.add(clean to addr)
+        }
+        if (cleanTargets.isEmpty()) return ForwardResult(null, null, emptyList())
+
+        val attempted = ArrayList<String>(cleanTargets.size)
+        val recvBuf = ByteArray(4096)
+        val expectedTxId0 = if (queryLen >= 2) queryBytes[0] else 0
+        val expectedTxId1 = if (queryLen >= 2) queryBytes[1] else 0
+        val startNs = System.nanoTime()
+        val deadlineMs = totalTimeoutMs.coerceAtLeast(300).toLong()
+
+        var ds: DatagramSocket? = null
+        try {
+            ds = DatagramSocket()
+            protectSocket?.invoke(ds)
+
+            var nextIdx = 0
+            fun sendNextWave(count: Int) {
+                var sent = 0
+                while (sent < count && nextIdx < cleanTargets.size) {
+                    val (label, addr) = cleanTargets[nextIdx++]
+                    attempted.add(label)
+                    runCatching {
+                        ds.send(DatagramPacket(queryBytes, queryLen, addr, 53))
+                    }
+                    sent++
+                }
+            }
+
+            // Wave 0: primary DNS immediately
+            sendNextWave(1)
+            var waveStage = 1
+
+            while (true) {
+                val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+                val remainingMs = deadlineMs - elapsedMs
+                if (remainingMs <= 0L) break
+
+                val nextWaveAtMs = when {
+                    waveStage == 1 && nextIdx < cleanTargets.size -> 180L
+                    waveStage == 2 && nextIdx < cleanTargets.size -> 450L
+                    else -> deadlineMs
+                }
+                val waitMs = (nextWaveAtMs - elapsedMs).coerceIn(20L, remainingMs).toInt()
+                ds.soTimeout = waitMs
+
+                try {
+                    val recvDp = DatagramPacket(recvBuf, recvBuf.size)
+                    ds.receive(recvDp)
+                    if (recvDp.length >= 12 &&
+                        (queryLen < 2 || (recvBuf[0] == expectedTxId0 && recvBuf[1] == expectedTxId1)) &&
+                        (recvBuf[2].toInt() and 0x80) != 0
+                    ) {
+                        val responder = recvDp.address?.hostAddress
+                        return ForwardResult(recvBuf.copyOfRange(0, recvDp.length), responder, attempted)
+                    }
+                } catch (_: SocketTimeoutException) {
+                    val afterElapsed = (System.nanoTime() - startNs) / 1_000_000L
+                    if (waveStage == 1 && afterElapsed >= 170L && nextIdx < cleanTargets.size) {
+                        sendNextWave(2)
+                        waveStage = 2
+                    } else if (waveStage == 2 && afterElapsed >= 440L && nextIdx < cleanTargets.size) {
+                        sendNextWave(2)
+                        waveStage = 3
+                    } else if (nextIdx >= cleanTargets.size && afterElapsed >= deadlineMs) {
+                        break
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            // Fall through to null response
+        } finally {
+            runCatching { ds?.close() }
+        }
+        return ForwardResult(null, null, attempted)
     }
 
     /**
@@ -251,42 +489,13 @@ object DnsPacketHandler {
         timeoutMs: Int = 2000,
         protectSocket: ((DatagramSocket) -> Boolean)? = null
     ): ByteArray? {
-        val candidates = if (upstreamServers.isEmpty()) FALLBACK_DNS_SERVERS else upstreamServers
-        val recvBuf = ByteArray(4096)
-
-        for (serverIp in candidates.take(3)) {
-            val clean = serverIp.trim()
-            if (clean.isEmpty() || FakeIpManager.isFakeIp(clean) || clean == "127.0.0.1" || clean == "0.0.0.0") {
-                continue
-            }
-            var ds: DatagramSocket? = null
-            try {
-                ds = DatagramSocket()
-                protectSocket?.invoke(ds)
-                ds.soTimeout = timeoutMs
-
-                val addrBytes = ipv4ToBytes(clean)
-                val targetAddr = if (addrBytes != null) {
-                    InetAddress.getByAddress(addrBytes)
-                } else {
-                    InetAddress.getByName(clean)
-                }
-
-                val sendDp = DatagramPacket(queryBytes, queryLen, targetAddr, 53)
-                ds.send(sendDp)
-
-                val recvDp = DatagramPacket(recvBuf, recvBuf.size)
-                ds.receive(recvDp)
-                if (recvDp.length > 0) {
-                    return recvBuf.copyOfRange(0, recvDp.length)
-                }
-            } catch (_: Exception) {
-                // Try next upstream DNS server
-            } finally {
-                runCatching { ds?.close() }
-            }
-        }
-        return null
+        return forwardQueryHedged(
+            queryBytes = queryBytes,
+            queryLen = queryLen,
+            upstreamServers = upstreamServers,
+            totalTimeoutMs = timeoutMs,
+            protectSocket = protectSocket
+        ).response
     }
 
     /**

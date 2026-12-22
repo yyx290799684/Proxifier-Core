@@ -8,9 +8,9 @@ import com.yangyx.proxy.data.model.RuleAction
 import com.yangyx.proxy.data.model.cleanHost
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -29,7 +29,12 @@ import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -43,7 +48,58 @@ object LocalTransparentProxyServer {
     private var serverSocket: ServerSocket? = null
     private var serverJob: Job? = null
     private var speedJob: Job? = null
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private fun daemonThreadFactory(prefix: String): ThreadFactory {
+        val seq = AtomicInteger(1)
+        return ThreadFactory { r ->
+            Thread(r, "$prefix-${seq.getAndIncrement()}").apply { isDaemon = true }
+        }
+    }
+
+    // Isolated from Dispatchers.IO so long-lived TCP connections never starve DNS, accepts, or Room DB.
+    private val controlScope = CoroutineScope(
+        SupervisorJob() + Executors.newFixedThreadPool(4, daemonThreadFactory("px-tcp-ctrl")).asCoroutineDispatcher()
+    )
+    private val relayExecutor = ThreadPoolExecutor(
+        8,
+        512,
+        30L,
+        TimeUnit.SECONDS,
+        SynchronousQueue(),
+        daemonThreadFactory("px-tcp-relay")
+    ).apply {
+        allowCoreThreadTimeOut(true)
+    }
+
+    private val activeSockets: MutableSet<Socket> = ConcurrentHashMap.newKeySet()
+    private val activeRelayCount = AtomicInteger(0)
+
+    fun runtimeStats(): String =
+        "active_sockets=${activeSockets.size} active_relays=${activeRelayCount.get()} tcp_pool=${relayExecutor.activeCount}/${relayExecutor.poolSize}/${relayExecutor.maximumPoolSize}"
+
+    fun getTcpPoolMetrics(): TcpPoolMetrics = TcpPoolMetrics(
+        activeSockets = activeSockets.size,
+        activeRelays = activeRelayCount.get(),
+        activeThreads = relayExecutor.activeCount,
+        poolSize = relayExecutor.poolSize,
+        maxThreads = relayExecutor.maximumPoolSize
+    )
+
+    data class TcpPoolMetrics(
+        val activeSockets: Int,
+        val activeRelays: Int,
+        val activeThreads: Int,
+        val poolSize: Int,
+        val maxThreads: Int
+    )
+
+    private fun closeAllActiveSockets() {
+        val snapshot = activeSockets.toList()
+        activeSockets.clear()
+        for (s in snapshot) {
+            runCatching { s.close() }
+        }
+    }
 
     private val _isRunning = MutableStateFlow(false)
     val isRunning: StateFlow<Boolean> = _isRunning
@@ -144,10 +200,11 @@ object LocalTransparentProxyServer {
         oldSpeedJob?.cancel()
         runCatching { serverSocket?.close() }
         serverSocket = null
+        closeAllActiveSockets()
 
         val readyLatch = CountDownLatch(1)
 
-        serverJob = scope.launch {
+        serverJob = controlScope.launch {
             oldJob?.cancelAndJoin()
 
             try {
@@ -177,7 +234,7 @@ object LocalTransparentProxyServer {
                     )
                 )
 
-                speedJob = scope.launch {
+                speedJob = controlScope.launch {
                     while (_isRunning.value) {
                         val up = currentUp.getAndSet(0)
                         val down = currentDown.getAndSet(0)
@@ -201,8 +258,14 @@ object LocalTransparentProxyServer {
                             continue
                         }
                     }
-                    scope.launch {
-                        handleClient(clientSocket)
+                    activeSockets.add(clientSocket)
+                    try {
+                        relayExecutor.execute {
+                            handleClient(clientSocket)
+                        }
+                    } catch (_: Throwable) {
+                        activeSockets.remove(clientSocket)
+                        runCatching { clientSocket.close() }
                     }
                 }
             } catch (e: Exception) {
@@ -251,6 +314,7 @@ object LocalTransparentProxyServer {
         serverJob?.cancel()
         runCatching { serverSocket?.close() }
         serverSocket = null
+        closeAllActiveSockets()
         bytesUpSec.value = 0L
         bytesDownSec.value = 0L
     }
@@ -417,6 +481,7 @@ object LocalTransparentProxyServer {
                 keepAlive = true
             }
             targetSocket = tSock
+            activeSockets.add(tSock)
 
             var handshakeErrorMsg: String? = null
             val connected: Boolean = if (ruleMatch.action == RuleAction.DIRECT) {
@@ -498,6 +563,8 @@ object LocalTransparentProxyServer {
             // Cleaned up in finally
         } finally {
             if (!handingOffToRelay) {
+                activeSockets.remove(clientSocket)
+                targetSocket?.let { activeSockets.remove(it) }
                 runCatching { clientSocket.close() }
                 runCatching { targetSocket?.close() }
             }
@@ -559,6 +626,17 @@ object LocalTransparentProxyServer {
     private fun relaySockets(client: Socket, target: Socket) {
         val openDirs = AtomicInteger(2)
         val closed = AtomicBoolean(false)
+        activeRelayCount.incrementAndGet()
+
+        fun closePair() {
+            if (closed.compareAndSet(false, true)) {
+                activeSockets.remove(client)
+                activeSockets.remove(target)
+                runCatching { client.close() }
+                runCatching { target.close() }
+                activeRelayCount.decrementAndGet()
+            }
+        }
 
         fun onDirFinished(dst: Socket) {
             runCatching {
@@ -566,63 +644,70 @@ object LocalTransparentProxyServer {
                     dst.shutdownOutput()
                 }
             }
-            if (openDirs.decrementAndGet() <= 0 && closed.compareAndSet(false, true)) {
-                runCatching { client.close() }
-                runCatching { target.close() }
-            }
-        }
-
-        fun onError() {
-            if (closed.compareAndSet(false, true)) {
-                runCatching { client.close() }
-                runCatching { target.close() }
-            }
-        }
-
-        scope.launch {
-            var cleanEof = false
-            try {
-                val buf = ByteArray(16384)
-                val inS = client.getInputStream()
-                val outS = target.getOutputStream()
-                while (_isRunning.value && !client.isClosed && !target.isClosed) {
-                    val r = inS.read(buf)
-                    if (r < 0) {
-                        cleanEof = true
-                        break
-                    }
-                    if (r == 0) continue
-                    outS.write(buf, 0, r)
-                    outS.flush()
-                    currentUp.addAndGet(r.toLong())
+            // Prevent half-open peers that never send FIN from holding threads/FDs indefinitely
+            runCatching {
+                if (!dst.isClosed) {
+                    dst.soTimeout = 30_000
                 }
-            } catch (_: Throwable) {
-                cleanEof = false
             }
-            if (cleanEof) onDirFinished(target) else onError()
+            if (openDirs.decrementAndGet() <= 0) {
+                closePair()
+            }
         }
 
-        scope.launch {
-            var cleanEof = false
-            try {
-                val buf = ByteArray(16384)
-                val inS = target.getInputStream()
-                val outS = client.getOutputStream()
-                while (_isRunning.value && !client.isClosed && !target.isClosed) {
-                    val r = inS.read(buf)
-                    if (r < 0) {
-                        cleanEof = true
-                        break
+        try {
+            relayExecutor.execute {
+                var cleanEof = false
+                try {
+                    val buf = ByteArray(16384)
+                    val inS = client.getInputStream()
+                    val outS = target.getOutputStream()
+                    while (_isRunning.value && !client.isClosed && !target.isClosed) {
+                        val r = inS.read(buf)
+                        if (r < 0) {
+                            cleanEof = true
+                            break
+                        }
+                        if (r == 0) continue
+                        outS.write(buf, 0, r)
+                        outS.flush()
+                        currentUp.addAndGet(r.toLong())
                     }
-                    if (r == 0) continue
-                    outS.write(buf, 0, r)
-                    outS.flush()
-                    currentDown.addAndGet(r.toLong())
+                } catch (_: Throwable) {
+                    cleanEof = false
                 }
-            } catch (_: Throwable) {
-                cleanEof = false
+                if (cleanEof) onDirFinished(target) else closePair()
             }
-            if (cleanEof) onDirFinished(client) else onError()
+        } catch (_: Throwable) {
+            closePair()
+            return
+        }
+
+        try {
+            relayExecutor.execute {
+                var cleanEof = false
+                try {
+                    val buf = ByteArray(16384)
+                    val inS = target.getInputStream()
+                    val outS = client.getOutputStream()
+                    while (_isRunning.value && !client.isClosed && !target.isClosed) {
+                        val r = inS.read(buf)
+                        if (r < 0) {
+                            cleanEof = true
+                            break
+                        }
+                        if (r == 0) continue
+                        outS.write(buf, 0, r)
+                        outS.flush()
+                        currentDown.addAndGet(r.toLong())
+                    }
+                } catch (_: Throwable) {
+                    cleanEof = false
+                }
+                if (cleanEof) onDirFinished(client) else closePair()
+            }
+        } catch (_: Throwable) {
+            closePair()
         }
     }
 

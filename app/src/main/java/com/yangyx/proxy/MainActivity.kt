@@ -113,6 +113,8 @@ class MainActivity : ComponentActivity() {
                 val bytesDownSec by viewModel.bytesDownSec.collectAsStateWithLifecycle()
                 val totalBytesUp by viewModel.totalBytesUp.collectAsStateWithLifecycle()
                 val totalBytesDown by viewModel.totalBytesDown.collectAsStateWithLifecycle()
+                val poolSnapshot by viewModel.currentPoolSnapshot.collectAsStateWithLifecycle()
+                val poolHistory by viewModel.poolHistory.collectAsStateWithLifecycle()
 
                 val isRootAvailable by viewModel.isRootAvailable.collectAsStateWithLifecycle()
                 val isKernelSuAvailable by viewModel.isKernelSuAvailable.collectAsStateWithLifecycle()
@@ -199,6 +201,8 @@ class MainActivity : ComponentActivity() {
                                 bytesDownSec = bytesDownSec,
                                 totalBytesUp = totalBytesUp,
                                 totalBytesDown = totalBytesDown,
+                                poolSnapshot = poolSnapshot,
+                                poolHistory = poolHistory,
                                 recentLogs = logs,
                                 lastError = lastError,
                                 onToggleEngine = { handleToggleEngine() },
@@ -206,7 +210,8 @@ class MainActivity : ComponentActivity() {
                                 onNavigateProxies = { navController.navigate(Screen.Proxies.route) },
                                 onNavigateRules = { navController.navigate(Screen.Rules.route) },
                                 onClearLastError = { viewModel.clearLastError() },
-                                onForceReset = { viewModel.forceResetAll() }
+                                onForceReset = { viewModel.forceResetAll() },
+                                onRefreshPoolStats = { viewModel.refreshPoolStats() }
                             )
                         }
 

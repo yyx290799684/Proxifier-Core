@@ -6,9 +6,9 @@ import com.yangyx.proxy.data.model.ProxyRule
 import com.yangyx.proxy.data.model.ProxyServer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -18,8 +18,13 @@ import java.net.DatagramSocket
 import java.net.InetSocketAddress
 import java.net.SocketException
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Lightweight local UDP DNS proxy for KernelSU / Root Transparent Proxy mode.
@@ -36,7 +41,79 @@ object LocalDnsProxyServer {
     const val DEFAULT_PORT = 1053
     const val DEFAULT_IPV6_PORT = 1054
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private fun daemonThreadFactory(prefix: String): ThreadFactory {
+        val seq = AtomicInteger(1)
+        return ThreadFactory { r ->
+            Thread(r, "$prefix-${seq.getAndIncrement()}").apply { isDaemon = true }
+        }
+    }
+
+    private val rxCount = AtomicLong(0)
+    private val txCount = AtomicLong(0)
+    private val fakeIpCount = AtomicLong(0)
+    private val directOkCount = AtomicLong(0)
+    private val directTimeoutCount = AtomicLong(0)
+    private val poolDroppedCount = AtomicLong(0)
+    private val errorCount = AtomicLong(0)
+
+    @Volatile
+    private var lastUpstream: String = "none"
+
+    @Volatile
+    private var lastErrorMsg: String = "none"
+
+    @Volatile
+    private var actualRcvBuf: Int = 0
+
+    @Volatile
+    private var actualV6RcvBuf: Int = 0
+
+    private val v4SendLock = Any()
+    private val v6SendLock = Any()
+
+    // Isolated from TCP relays and Dispatchers.IO so DNS never starves under heavy TCP load.
+    private val listenerScope = CoroutineScope(
+        SupervisorJob() + Executors.newFixedThreadPool(4, daemonThreadFactory("px-dns-listen")).asCoroutineDispatcher()
+    )
+    private val workerExecutor = ThreadPoolExecutor(
+        2,
+        64,
+        30L,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue(256),
+        daemonThreadFactory("px-dns-work")
+    ) { r, executor ->
+        if (!executor.isShutdown) {
+            poolDroppedCount.incrementAndGet()
+            executor.queue.poll()
+            executor.execute(r)
+        }
+    }.apply {
+        allowCoreThreadTimeOut(true)
+    }
+
+    fun runtimeStats(): String =
+        "dns_pool=${workerExecutor.activeCount}/${workerExecutor.poolSize}/${workerExecutor.maximumPoolSize} dns_queue=${workerExecutor.queue.size}"
+
+    fun dnsDiagStats(): String =
+        "rx=${rxCount.get()} tx=${txCount.get()} fakeip=${fakeIpCount.get()} direct_ok=${directOkCount.get()} direct_to=${directTimeoutCount.get()} pool_drop=${poolDroppedCount.get()} err=${errorCount.get()} rcvbuf=$actualRcvBuf/$actualV6RcvBuf last_up=$lastUpstream last_err=$lastErrorMsg"
+
+    fun getDnsPoolMetrics(): DnsPoolMetrics = DnsPoolMetrics(
+        activeThreads = workerExecutor.activeCount,
+        poolSize = workerExecutor.poolSize,
+        maxThreads = workerExecutor.maximumPoolSize,
+        queueSize = workerExecutor.queue.size,
+        queueCapacity = 256
+    )
+
+    data class DnsPoolMetrics(
+        val activeThreads: Int,
+        val poolSize: Int,
+        val maxThreads: Int,
+        val queueSize: Int,
+        val queueCapacity: Int
+    )
+
     private var serverSocket: DatagramSocket? = null
     private var serverJob: Job? = null
     private var ipv6Socket: DatagramSocket? = null
@@ -101,6 +178,17 @@ object LocalDnsProxyServer {
         onErrorCallback = onError
         _lastError.value = null
         directDnsLogCount.set(0)
+        rxCount.set(0)
+        txCount.set(0)
+        fakeIpCount.set(0)
+        directOkCount.set(0)
+        directTimeoutCount.set(0)
+        poolDroppedCount.set(0)
+        errorCount.set(0)
+        lastUpstream = "none"
+        lastErrorMsg = "none"
+        actualRcvBuf = 0
+        actualV6RcvBuf = 0
 
         val oldJob = serverJob
         val oldV6Job = ipv6Job
@@ -116,15 +204,18 @@ object LocalDnsProxyServer {
         val readyLatch = CountDownLatch(1)
         val readyV6Latch = CountDownLatch(1)
 
-        serverJob = scope.launch {
+        serverJob = listenerScope.launch {
             oldJob?.cancelAndJoin()
             try {
                 // Bind strictly to 127.0.0.1 (NOT 0.0.0.0) so UDP replies always originate from
                 // 127.0.0.1 and match Linux conntrack reverse-NAT for iptables DNAT/REDIRECT.
                 val sock = DatagramSocket(null).apply {
                     reuseAddress = true
+                    runCatching { receiveBufferSize = 1024 * 1024 }
+                    runCatching { sendBufferSize = 512 * 1024 }
                     bind(InetSocketAddress("127.0.0.1", port))
                 }
+                actualRcvBuf = runCatching { sock.receiveBufferSize }.getOrDefault(0)
                 serverSocket = sock
                 _isRunning.value = true
                 readyLatch.countDown()
@@ -155,12 +246,13 @@ object LocalDnsProxyServer {
                         continue
                     }
 
+                    rxCount.incrementAndGet()
                     val clientAddr = dp.address
                     val clientPort = dp.port
                     val queryData = dp.data.copyOfRange(dp.offset, dp.offset + dp.length)
 
-                    launch {
-                        handleQuery(sock, queryData, clientAddr, clientPort)
+                    workerExecutor.execute {
+                        handleQuery(sock, v4SendLock, queryData, clientAddr, clientPort)
                     }
                 }
             } catch (e: Exception) {
@@ -193,13 +285,16 @@ object LocalDnsProxyServer {
         }
 
         // Companion IPv6 loopback DNS socket ([::1]:1054) for IPv6-primary / IPv6-DNS-only networks
-        ipv6Job = scope.launch {
+        ipv6Job = listenerScope.launch {
             oldV6Job?.cancelAndJoin()
             try {
                 val sock6 = DatagramSocket(null).apply {
                     reuseAddress = true
+                    runCatching { receiveBufferSize = 1024 * 1024 }
+                    runCatching { sendBufferSize = 512 * 1024 }
                     bind(InetSocketAddress("::1", ipv6Port))
                 }
+                actualV6RcvBuf = runCatching { sock6.receiveBufferSize }.getOrDefault(0)
                 ipv6Socket = sock6
                 _isIpv6Running.value = true
                 readyV6Latch.countDown()
@@ -230,12 +325,13 @@ object LocalDnsProxyServer {
                         continue
                     }
 
+                    rxCount.incrementAndGet()
                     val clientAddr = dp.address
                     val clientPort = dp.port
                     val queryData = dp.data.copyOfRange(dp.offset, dp.offset + dp.length)
 
-                    launch {
-                        handleQuery(sock6, queryData, clientAddr, clientPort)
+                    workerExecutor.execute {
+                        handleQuery(sock6, v6SendLock, queryData, clientAddr, clientPort)
                     }
                 }
             } catch (_: Exception) {
@@ -266,6 +362,7 @@ object LocalDnsProxyServer {
 
     private fun handleQuery(
         serverSock: DatagramSocket,
+        sendLock: Any,
         queryData: ByteArray,
         clientAddr: java.net.InetAddress,
         clientPort: Int
@@ -284,6 +381,7 @@ object LocalDnsProxyServer {
                         when (question.qtype) {
                             DnsPacketHandler.TYPE_A -> {
                                 val fakeIp = FakeIpManager.getOrAllocate(question.domain)
+                                fakeIpCount.incrementAndGet()
                                 onLogCallback?.invoke(
                                     ConnectionLog(
                                         appName = "System DNS",
@@ -324,9 +422,16 @@ object LocalDnsProxyServer {
                         DnsPacketHandler.buildNxDomainResponse(queryData, question)
                     }
                     RuleMatcher.DnsDecision.REAL_DNS -> {
-                        val upstreams = DnsPacketHandler.getPhysicalDnsServers(appContext)
-                        val resp = DnsPacketHandler.forwardQuery(queryData, queryData.size, upstreams, timeoutMs = 800)
+                        val fwd = DnsPacketHandler.forwardQuerySmart(
+                            context = appContext,
+                            queryBytes = queryData,
+                            queryLen = queryData.size,
+                            timeoutMs = 1100
+                        )
+                        val resp = fwd.response
                         if (resp != null) {
+                            directOkCount.incrementAndGet()
+                            fwd.upstreamUsed?.let { lastUpstream = it }
                             DnsPacketHandler.snoopResponse(resp, resp.size, question.domain)
                             if (directDnsLogCount.incrementAndGet() <= 5) {
                                 onLogCallback?.invoke(
@@ -339,11 +444,14 @@ object LocalDnsProxyServer {
                                         proxyNameUsed = "直连DNS",
                                         status = "CONNECTED",
                                         protocol = "DNS",
-                                        handshakeDetail = "Direct DNS OK (${resp.size}B) from ${clientAddr.hostAddress}:$clientPort via ${upstreams.firstOrNull()}"
+                                        handshakeDetail = "Direct DNS OK (${resp.size}B) from ${clientAddr.hostAddress}:$clientPort via ${fwd.upstreamUsed ?: fwd.attempted.firstOrNull()}"
                                     )
                                 )
                             }
+                            resp
                         } else {
+                            directTimeoutCount.incrementAndGet()
+                            val tried = fwd.attempted.joinToString()
                             onLogCallback?.invoke(
                                 ConnectionLog(
                                     appName = "System DNS",
@@ -354,26 +462,33 @@ object LocalDnsProxyServer {
                                     proxyNameUsed = "直连DNS",
                                     status = "FAILED_HANDSHAKE",
                                     protocol = "DNS",
-                                    handshakeDetail = "Upstream DNS timeout: ${upstreams.take(3).joinToString()}",
-                                    detailError = "All upstream DNS servers timed out"
+                                    handshakeDetail = "Upstream DNS timeout: $tried",
+                                    detailError = "All upstream DNS servers timed out (replied SERVFAIL)"
                                 )
                             )
+                            DnsPacketHandler.buildServFailResponse(queryData, question)
                         }
-                        resp
                     }
                 }
             } else {
-                val upstreams = DnsPacketHandler.getPhysicalDnsServers(appContext)
-                DnsPacketHandler.forwardQuery(queryData, queryData.size, upstreams, timeoutMs = 800)
+                DnsPacketHandler.forwardQuerySmart(
+                    context = appContext,
+                    queryBytes = queryData,
+                    queryLen = queryData.size,
+                    timeoutMs = 1100
+                ).response
             }
 
             if (responseBytes != null && !serverSock.isClosed) {
                 val outPacket = DatagramPacket(responseBytes, responseBytes.size, clientAddr, clientPort)
-                synchronized(serverSock) {
+                synchronized(sendLock) {
                     serverSock.send(outPacket)
                 }
+                txCount.incrementAndGet()
             }
         } catch (e: Exception) {
+            errorCount.incrementAndGet()
+            lastErrorMsg = "${e.javaClass.simpleName}:${e.message?.take(60)}"
             onLogCallback?.invoke(
                 ConnectionLog(
                     appName = "System DNS",

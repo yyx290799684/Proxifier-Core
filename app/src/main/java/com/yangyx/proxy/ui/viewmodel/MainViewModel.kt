@@ -9,6 +9,7 @@ import androidx.lifecycle.viewModelScope
 import com.yangyx.proxy.data.model.AppInfo
 import com.yangyx.proxy.data.model.ConnectionLog
 import com.yangyx.proxy.data.model.EngineMode
+import com.yangyx.proxy.data.model.PoolSnapshot
 import com.yangyx.proxy.data.model.ProxyRule
 import com.yangyx.proxy.data.model.ProxyServer
 import com.yangyx.proxy.data.model.ProxyType
@@ -55,6 +56,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val bytesDownSec: StateFlow<Long> = repository.bytesDownSec
     val totalBytesUp: StateFlow<Long> = repository.totalBytesUp
     val totalBytesDown: StateFlow<Long> = repository.totalBytesDown
+    val currentPoolSnapshot: StateFlow<PoolSnapshot> = repository.currentPoolSnapshot
+    val poolHistory: StateFlow<List<PoolSnapshot>> = repository.poolHistory
 
     private val _installedApps = MutableStateFlow<List<AppInfo>>(emptyList())
     val installedApps: StateFlow<List<AppInfo>> = _installedApps.asStateFlow()
@@ -206,6 +209,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             repository.refreshRootDiagnostics()
             _userMessage.value = "已刷新实时流量统计与诊断信息"
         }
+    }
+
+    fun refreshPoolStats() {
+        repository.samplePoolStats()
     }
 
     fun exportKernelSuModule(onExportDone: (File) -> Unit) {
